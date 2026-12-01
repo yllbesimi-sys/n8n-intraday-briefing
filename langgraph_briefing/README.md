@@ -1,0 +1,193 @@
+# The briefing as a LangGraph graph
+
+The same intraday staffing briefing as the n8n workflow, rebuilt in Python with
+[LangGraph](https://langchain-ai.github.io/langgraph/). It reads the same synthetic data, uses the
+same gap maths and the same prompt from `prompts/briefing.md`, and writes the same log columns.
+
+One thing is new: **the graph pauses before anything is sent to Telegram.** A person reads the
+draft and chooses approve, edit or reject. In n8n this was the optional Stage 5 approval step, and
+it was never built.
+
+## The graph
+
+```mermaid
+flowchart TD
+    START([start]) --> load_data
+    load_data --> find_gaps
+    find_gaps --> flag_newest
+    flag_newest -. "2+ short" .-> write_briefing
+    flag_newest -. "quiet" .-> log_run
+    write_briefing --> human_review
+    human_review -. "approve / edit" .-> send_telegram
+    human_review -. "reject" .-> log_run
+    send_telegram --> log_run
+    log_run --> END([end])
+    style human_review fill:#ffe9a8,stroke:#b38600
+```
+
+Dotted arrows are conditional edges: a small function decides which way to go.
+`python langgraph_briefing/briefing_graph.py --draw` prints the diagram LangGraph builds from the code.
+
+## Three ideas before the nodes
+
+| LangGraph | What it is | Closest thing in n8n |
+| --- | --- | --- |
+| **State** | One Python dict for the whole run (`BriefingState`). Every node can read all of it. | The items flowing between nodes, plus `$('Node name')` to look back at earlier nodes |
+| **Node** | A plain Python function: state in, *only the changed keys* out. LangGraph merges them into the state. | A node on the canvas |
+| **Edge** | Which node runs next. A conditional edge calls a function that returns a node name. | A connection; the If node for a conditional one |
+
+The main difference from n8n: in n8n each node gets a *list of items* from the node before it. In
+LangGraph there is one shared state, so `log_run` can read `flagged` and `input_tokens` directly
+instead of reaching back with `$('Sort').isExecuted`.
+
+## Node by node
+
+### 1. `load_data`  (n8n: Read/Write Files from Disk + Extract from File)
+Opens the CSV and turns each line into a dict, like `{"interval_start": "11:00", "actual_contacts": "180", ...}`.
+The values are still text at this point, just like after n8n's Extract from File.
+Returns `{"rows": [...]}`.
+
+### 2. `find_gaps`  (n8n: Code node, `scripts/staffing_gap.js`)
+The same calculation, line for line:
+required agents = actual contacts x AHT seconds / 1800 / 0.85, gap = logged in - required, and the
+cause (adherence, volume, both, or none). Two details keep it identical to the JavaScript:
+- `to_number()` plays the part of `Number()`, and stops with a clear error on a bad value.
+- `round1()` rounds .5 up like `Math.round`. Python's own `round()` rounds .5 to the nearest even
+  number, which could have given a different answer from n8n on some values.
+
+Checked: on the full-day file, all 30 intervals come out identical to the Code node's output.
+Returns `{"intervals": [...], "newest_interval": "21:30"}`.
+
+### 3. `flag_newest`  (n8n: Filter + Sort)
+Keeps the newest interval only if it is 2 or more agents short (`gap <= -2`), sorted worst first.
+So a problem is reported once, not every 30 minutes for the rest of the day (your Stage 4 decision).
+Returns `{"flagged": [...]}`. The list is empty on a quiet run.
+
+### Conditional edge `route_after_flag`  (n8n: If)
+Not a node, just a function: `flagged` has something in it, so go to `write_briefing`; empty, so go
+straight to `log_run`. Quiet runs never call Claude, so they cost nothing, as before.
+
+The n8n bug where Sort crashed on an empty item can't happen here: an empty list sorts fine, and the
+decision is made on the list itself, not on "does the first item have a gap field".
+
+### 4. `write_briefing`  (n8n: Aggregate + Message a model)
+Builds the same user message as the n8n node (date, then the flagged intervals as JSON between
+`<intervals>` tags) and sends it to Claude Haiku 5.5 with the system message **read from
+`prompts/briefing.md`**. Both versions use that one prompt file, so a prompt fix only has to be made once.
+
+Two Stage 3 lessons are built in: the token limit stays at 1500, and if Claude's reply has no text
+(for example the thinking used up the whole budget) the node raises an error instead of passing on
+an empty briefing.
+
+This node has a **retry policy**: 3 tries, 5 seconds apart, like n8n's "Retry on fail". One
+improvement: n8n retried every error, so your broken-key test tried a wrong key three times. Here
+`is_temporary()` only retries errors that can fix themselves (no connection, rate limit, server error).
+A wrong key fails at once.
+
+### 5. `human_review`  (new: the interrupt)
+This is the pause. The node calls `interrupt({...draft...})`, and three things happen:
+
+1. LangGraph stops the run and saves the whole state in the **checkpointer** (here `InMemorySaver`).
+2. `graph.invoke(...)` returns to the caller with the draft under the key `"__interrupt__"`.
+3. The run waits until someone calls `graph.invoke(Command(resume=answer), config)` with the same
+   `thread_id`. Then `interrupt()` returns `answer`, and the node carries on.
+
+The command-line runner (`main()`) shows the draft and asks `[a]pprove and send, [e]dit, or [r]eject?`.
+Edit replaces the briefing text with what you type.
+
+One trap to know: **on resume, LangGraph runs the node again from its first line.** It does not
+continue in the middle of the function. That is why nothing in `human_review` comes before
+`interrupt()`: if it sent or logged something there, that would happen twice.
+
+Why a node with `interrupt()` and not `interrupt_before=["send_telegram"]` when compiling: both pause
+before sending, but `interrupt()` can also hand a value back (approve, reject, or edited text), and
+the pause lives in the graph itself, not in how it is started.
+
+### Conditional edge `route_after_review`
+Approve or edit: go to `send_telegram`. Reject: go to `log_run`, nothing is sent.
+
+### 6. `send_telegram`  (n8n: Send a text message)
+Posts the briefing through the Telegram Bot API, using `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
+from the environment. Same retry policy as `write_briefing`. With `--dry-run` it prints the message
+instead and logs `sent: no`.
+
+### 7. `log_run`  (n8n: Make log line + Convert to File + Write File to Disk)
+Appends one line to `logs/langgraph_runs.csv` with the same columns as `logs/runs.csv`:
+run_time, status, newest_interval, flagged, sent, input_tokens, output_tokens, error_node.
+It is a separate file so the n8n log and its daily summary stay unchanged.
+`python scripts/summarise_log.py logs/langgraph_runs.csv` summarises it.
+
+### When something fails  (n8n: the Error workflow)
+`main()` wraps the run in `try/except`. After a failure, `graph.get_state(config).next` says which
+node was running when it broke (the checkpointer saved the step before it). That name goes into the
+log's `error_node` column and into a Telegram alert, like "failed at node: write_briefing".
+
+## How to run it
+
+One-time setup, from the project folder in PowerShell:
+
+```powershell
+python -m venv .venv-langgraph
+```
+
+```powershell
+.venv-langgraph\Scripts\python -m pip install -r langgraph_briefing\requirements.txt
+```
+
+The tests need no keys and no network (Claude and Telegram are replaced by fakes):
+
+```powershell
+.venv-langgraph\Scripts\python -m unittest discover -s langgraph_briefing -v
+```
+
+For a real run, put the keys in the environment **for this PowerShell window only**. They are never
+written to a file. The n8n credential can't be read back out of n8n, so use a separate Anthropic key
+(for example `langgraph-local`, with a low spend limit):
+
+```powershell
+$env:ANTHROPIC_API_KEY = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Anthropic key')).Password
+```
+
+Make data where the newest interval is short, then run with `--dry-run` (calls Claude, prints instead of sending):
+
+```powershell
+python scripts/make_intraday_data.py --interval 11:00
+```
+
+```powershell
+.venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py --dry-run
+```
+
+To send for real, also set the Telegram values, then run without `--dry-run`:
+
+```powershell
+$env:TELEGRAM_BOT_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Telegram bot token')).Password
+```
+
+```powershell
+$env:TELEGRAM_CHAT_ID = Read-Host 'Telegram chat ID'
+```
+
+```powershell
+.venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py
+```
+
+Afterwards, bring back the full-day data file:
+
+```powershell
+python scripts/make_intraday_data.py
+```
+
+## n8n and LangGraph side by side
+
+| | n8n | LangGraph |
+| --- | --- | --- |
+| Building | Drag nodes on a canvas | Write Python functions and connect them in `build_graph()` |
+| Seeing a run | Every node's input and output in the UI | Print statements, or LangSmith/LangGraph Studio (not set up here) |
+| Data between steps | A list of items per node | One shared state dict |
+| Branching | If node | Conditional edge (a function that returns a node name) |
+| Retries | "Retry on fail" on the node, every error | `RetryPolicy` on the node, with `retry_on` to pick which errors |
+| Human approval | Telegram "send and wait for response" (not built) | `interrupt()` + checkpointer, built |
+| Schedule | Schedule Trigger | Not included. A scheduled run would sit waiting at the interrupt with no one at the keyboard; that needs a saved checkpointer (for example SQLite) and a second command to resume. |
+| Credentials | Stored in n8n | Environment variables for the session |
+| Testing | Pinned data, manual runs | Unit tests with fakes, no keys needed |

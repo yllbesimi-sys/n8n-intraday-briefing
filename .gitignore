@@ -1,6 +1,10 @@
 # n8n run logs - created on every run, not part of the project
 logs/
 
+# Python virtual environment for the LangGraph version - recreate with pip install -r
+.venv-langgraph/
+__pycache__/
+
 # Local secrets file - never commit (credentials live in n8n)
 .env
 

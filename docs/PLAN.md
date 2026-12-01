@@ -229,3 +229,8 @@ agreed exception to "Yll builds every node": Claude Code built that workflow thr
     structure, not facts.
   - To undo: delete the API key in n8n, delete `N8N_API_KEY` in Windows, and run
     `claude mcp remove n8n-mcp -s local`.
+- Stage 8 (optional, branch `langgraph-briefing`): in progress. The briefing rebuilt as a LangGraph
+  graph in `langgraph_briefing/` (Claude Code wrote it; explained node by node in its README), with
+  an `interrupt()` approval step before Telegram (approve, edit or reject). Same gap maths (all 30
+  intervals match `staffing_gap.js`), same prompt file, log in `logs/langgraph_runs.csv`. 9 unit tests
+  pass with fakes; a quiet end-to-end run works. Still to do: a real run with Claude and Telegram.
