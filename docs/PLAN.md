@@ -231,6 +231,9 @@ agreed exception to "Yll builds every node": Claude Code built that workflow thr
     `claude mcp remove n8n-mcp -s local`.
 - Stage 8 (optional, branch `langgraph-briefing`): in progress. The briefing rebuilt as a LangGraph
   graph in `langgraph_briefing/` (Claude Code wrote it; explained node by node in its README), with
-  an `interrupt()` approval step before Telegram (approve, edit or reject). Same gap maths (all 30
-  intervals match `staffing_gap.js`), same prompt file, log in `logs/langgraph_runs.csv`. 9 unit tests
-  pass with fakes; a quiet end-to-end run works. Still to do: a real run with Claude and Telegram.
+  an `interrupt()` approval step before Telegram (approve, edit or reject), and a `check_numbers`
+  node: every number in Claude's briefing must be in the flagged data, with one retry naming the
+  wrong numbers, then a numbers-only template; the reviewer sees whether the check passed. Same gap
+  maths (all 30 intervals match `staffing_gap.js`), same prompt file, log in
+  `logs/langgraph_runs.csv`. 14 unit tests pass with fakes; a quiet end-to-end run works. Still to
+  do: a real run with Claude and Telegram.

@@ -3,8 +3,9 @@ The intraday staffing briefing, rebuilt as a LangGraph graph.
 
 Same job as the n8n workflow (workflows/stage-5-reliable.json), written as Python:
 read the interval file, find the newest interval if it is 2+ agents short, have Claude
-write a briefing, and send it to Telegram. One difference: the graph STOPS before
-sending and waits for a person to approve, edit or reject the briefing.
+write a briefing, and send it to Telegram. Two differences: every number in Claude's
+briefing is checked against the data, and the graph STOPS before sending and waits for
+a person to approve, edit or reject the briefing.
 
 How LangGraph works, in three words: state, nodes, edges.
   - State  = one Python dict that travels through the graph (like an n8n item, but one
@@ -16,13 +17,15 @@ How LangGraph works, in three words: state, nodes, edges.
 
 The graph (run with --draw to print it as a Mermaid diagram):
 
-  START -> load_data -> find_gaps -> flag_newest --(flagged?)--> write_briefing -> human_review
-                                          |                                         |
-                                          | no                      approve / edit  |  reject
-                                          v                                         v
-                                       log_run <------------ send_telegram <--------+
-                                          |
-                                         END
+  START -> load_data -> find_gaps -> flag_newest
+  flag_newest     2+ agents short          -> write_briefing
+                  quiet                    -> log_run
+  write_briefing                           -> check_numbers
+  check_numbers   wrong number, 1st draft  -> write_briefing (one retry, wrong numbers named)
+                  otherwise                -> human_review   (2nd wrong draft: numbers-only template)
+  human_review    approve or edit          -> send_telegram -> log_run
+                  reject                   -> log_run
+  log_run -> END
 
 Secrets: nothing is read from a file. The Anthropic SDK reads ANTHROPIC_API_KEY from the
 environment; Telegram uses TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from the environment.
@@ -68,6 +71,7 @@ INTERVAL_SECONDS = 1800  # one interval = 30 minutes
 TARGET_OCCUPANCY = 0.85  # agents should be busy 85% of the time, not 100%
 VOLUME_LIMIT = 1.10      # more than 110% of forecast counts as a volume problem
 FLAG_AT = -2             # the n8n Filter: gap <= -2 (2 or more agents short)
+MAX_DRAFTS = 2           # write_briefing runs at most twice: the first draft and one retry
 
 
 # ---------------------------------------------------------------------------
@@ -81,9 +85,12 @@ class BriefingState(TypedDict, total=False):
     intervals: list[dict]  # find_gaps: every interval with required_agents, gap, cause
     newest_interval: str   # find_gaps: the last interval in the file, e.g. "11:00"
     flagged: list[dict]    # flag_newest: the newest interval, if 2+ agents short (else empty)
-    briefing: str          # write_briefing (and human_review, if the person edits it)
-    input_tokens: int      # write_briefing: tokens Claude read
-    output_tokens: int     # write_briefing: tokens Claude wrote, thinking included
+    briefing: str          # write_briefing (replaced by check_numbers or human_review if needed)
+    attempts: int          # write_briefing: how many drafts Claude has written (1 or 2)
+    input_tokens: int      # write_briefing: tokens Claude read, all drafts added up
+    output_tokens: int     # write_briefing: tokens Claude wrote, thinking included, all drafts
+    mismatch: list[str]    # check_numbers: numbers in the latest draft that are not in the data
+    number_check: str      # check_numbers: the line the reviewer sees, e.g. "Number check: passed."
     decision: str          # human_review: "approve", "edit" or "reject"
     sent: bool             # send_telegram: True once Telegram accepted the message
 
@@ -181,6 +188,51 @@ def flag_intervals(intervals: list[dict], newest_only: bool = True) -> list[dict
     return sorted(flagged, key=lambda i: i["gap"])  # most negative gap first
 
 
+# Dates (2026-11-23) and times (11:00) are matched whole first, so "11:00" counts as one
+# value and not as the two numbers 11 and 00. Anything else is a plain number: 8.3, 27.
+NUMBER_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}|\d+(?:\.\d+)?")
+
+
+def numbers_not_in_data(text: str, flagged: list[dict]) -> list[str]:
+    """Every date, time and number in the text that is not in the flagged intervals.
+    An empty list means the check passed."""
+    allowed_text = {i["date"] for i in flagged} | {i["interval_start"] for i in flagged}
+    allowed_numbers = {len(flagged)}  # the count in the first line: "1 interval short"
+    for interval in flagged:
+        for value in interval.values():
+            if isinstance(value, (int, float)):
+                # abs(): the prompt says to write the gap without the minus sign, so 8.3 for -8.3.
+                allowed_numbers.add(abs(value))
+
+    unknown = []
+    for found in NUMBER_PATTERN.findall(text):
+        if "-" in found:
+            ok = found in allowed_text              # a date
+        elif ":" in found:
+            ok = found.zfill(5) in allowed_text     # a time; "9:30" counts as "09:30"
+        else:
+            ok = float(found) in allowed_numbers    # "27" and "27.0" both match 27
+        if not ok and found not in unknown:
+            unknown.append(found)
+    return unknown
+
+
+def numbers_only_briefing(flagged: list[dict]) -> str:
+    """The fallback when Claude's draft fails the number check twice. Built straight from the
+    data, without Claude, so every number in it is right. It suggests no action."""
+    count = len(flagged)
+    lines = [f"Staffing briefing {flagged[0]['date']}: {count} interval{'' if count == 1 else 's'} short."]
+    for i in flagged:
+        lines.append(
+            f"{i['interval_start']} - {abs(i['gap'])} agents short ({i['cause']}): "
+            f"{i['logged_in_agents']} logged in, {i['required_agents']} needed, "
+            f"{i['scheduled_agents']} scheduled; {i['actual_contacts']} contacts, "
+            f"{i['forecast_contacts']} forecast."
+        )
+    lines.append("Numbers only: the written briefing failed the number check twice.")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # The nodes. Each one: state in, a dict of changed keys out.
 # ---------------------------------------------------------------------------
@@ -235,7 +287,8 @@ def flag_newest(state: BriefingState) -> dict:
 
 
 def write_briefing(state: BriefingState) -> dict:
-    """n8n: Aggregate + 'Message a model'. Same prompt, same model, same token limit."""
+    """n8n: Aggregate + 'Message a model'. Same prompt, same model, same token limit.
+    Runs a second time if check_numbers finds a number that is not in the data."""
     flagged = state["flagged"]
     # The same user message the n8n node built with {{ }} expressions.
     user = (
@@ -245,8 +298,56 @@ def write_briefing(state: BriefingState) -> dict:
         f"{json.dumps(flagged, indent=2)}\n"
         "</intervals>"
     )
+    if state.get("mismatch"):
+        # Second draft: check_numbers found numbers that are not in the data. Show Claude its
+        # first draft and name those numbers. The data above stays, so it can find the right ones.
+        user += (
+            "\n\nYour previous briefing was:\n"
+            f"<previous_briefing>\n{state['briefing']}\n</previous_briefing>\n"
+            f"These numbers in it are not in the data: {', '.join(state['mismatch'])}. "
+            "Write the briefing again. Use only numbers that appear in the intervals above."
+        )
     text, input_tokens, output_tokens = ask_claude(load_system_prompt(), user)
-    return {"briefing": text, "input_tokens": input_tokens, "output_tokens": output_tokens}
+    return {
+        "briefing": text,
+        "attempts": state.get("attempts", 0) + 1,
+        # Added up, so after a retry the log shows what both drafts cost.
+        "input_tokens": state.get("input_tokens", 0) + input_tokens,
+        "output_tokens": state.get("output_tokens", 0) + output_tokens,
+    }
+
+
+def check_numbers(state: BriefingState) -> dict:
+    """New, no n8n equivalent. The prompt tells Claude to use only numbers from the data;
+    this node checks that it did, instead of trusting it.
+
+    Three outcomes:
+      - every number is in the data: passed, on to the reviewer
+      - a wrong number in the first draft: route_after_check sends the run back to
+        write_briefing once, with the wrong numbers named
+      - still a wrong number in the second draft: Claude's text is replaced with
+        numbers_only_briefing(), and the reviewer is told so
+    """
+    wrong = numbers_not_in_data(state["briefing"], state["flagged"])
+
+    if not wrong:
+        if state["attempts"] == 1:
+            line = "Number check: passed. Every number is in the flagged data."
+        else:
+            # state["mismatch"] still holds what was wrong in the first draft.
+            line = ("Number check: passed on the second draft. The first draft had numbers "
+                    f"not in the data: {', '.join(state['mismatch'])}.")
+        return {"mismatch": [], "number_check": line}
+
+    if state["attempts"] < MAX_DRAFTS:
+        return {"mismatch": wrong}  # route_after_check sends the run back to write_briefing
+
+    return {
+        "mismatch": wrong,
+        "briefing": numbers_only_briefing(state["flagged"]),
+        "number_check": (f"Number check: FAILED twice (not in the data: {', '.join(wrong)}). "
+                         "Claude's briefing was replaced with the numbers-only template."),
+    }
 
 
 def human_review(state: BriefingState) -> dict:
@@ -260,12 +361,16 @@ def human_review(state: BriefingState) -> dict:
     Careful: on resume, LangGraph runs this node again FROM THE TOP. So nothing before
     interrupt() may have side effects (no sending, no logging), or it would happen twice.
     """
-    answer = interrupt({"briefing": state["briefing"], "newest_interval": state["newest_interval"]})
+    answer = interrupt({
+        "briefing": state["briefing"],
+        "newest_interval": state["newest_interval"],
+        "number_check": state["number_check"],
+    })
 
     action = answer.get("action")
     if action == "approve":
         return {"decision": "approve"}
-    if action == "edit":
+    if action == "edit":  # the person's own text: it is not number-checked again
         return {"decision": "edit", "briefing": answer["text"]}
     return {"decision": "reject"}
 
@@ -313,6 +418,14 @@ def route_after_flag(state: BriefingState) -> str:
     return "write_briefing" if state["flagged"] else "log_run"
 
 
+def route_after_check(state: BriefingState) -> str:
+    """A wrong number in the first draft -> write it once more. Otherwise -> the reviewer.
+    MAX_DRAFTS is what stops this loop from calling Claude again and again."""
+    if state["mismatch"] and state["attempts"] < MAX_DRAFTS:
+        return "write_briefing"
+    return "human_review"
+
+
 def route_after_review(state: BriefingState) -> str:
     """Approved or edited -> send. Rejected -> log the run, send nothing."""
     return "log_run" if state["decision"] == "reject" else "send_telegram"
@@ -332,6 +445,7 @@ def build_graph(checkpointer=None):
     builder.add_node("find_gaps", find_gaps)
     builder.add_node("flag_newest", flag_newest)
     builder.add_node("write_briefing", write_briefing, retry_policy=retry)
+    builder.add_node("check_numbers", check_numbers)
     builder.add_node("human_review", human_review)
     builder.add_node("send_telegram", send_telegram, retry_policy=retry)
     builder.add_node("log_run", log_run)
@@ -340,7 +454,8 @@ def build_graph(checkpointer=None):
     builder.add_edge("load_data", "find_gaps")
     builder.add_edge("find_gaps", "flag_newest")
     builder.add_conditional_edges("flag_newest", route_after_flag, ["write_briefing", "log_run"])
-    builder.add_edge("write_briefing", "human_review")
+    builder.add_edge("write_briefing", "check_numbers")
+    builder.add_conditional_edges("check_numbers", route_after_check, ["write_briefing", "human_review"])
     builder.add_conditional_edges("human_review", route_after_review, ["send_telegram", "log_run"])
     builder.add_edge("send_telegram", "log_run")
     builder.add_edge("log_run", END)
@@ -357,6 +472,7 @@ def ask_person(draft: dict) -> dict:
     """Show the draft and ask what to do. Returns the value passed to Command(resume=...)."""
     print(f"\nDraft briefing for the {draft['newest_interval']} interval:\n")
     print(draft["briefing"])
+    print(f"\n{draft['number_check']}")
     while True:
         choice = input("\n[a]pprove and send, [e]dit, or [r]eject? ").strip().lower()
         if choice in ("a", "approve"):

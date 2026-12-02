@@ -4,9 +4,14 @@ The same intraday staffing briefing as the n8n workflow, rebuilt in Python with
 [LangGraph](https://langchain-ai.github.io/langgraph/). It reads the same synthetic data, uses the
 same gap maths and the same prompt from `prompts/briefing.md`, and writes the same log columns.
 
-One thing is new: **the graph pauses before anything is sent to Telegram.** A person reads the
-draft and chooses approve, edit or reject. In n8n this was the optional Stage 5 approval step, and
-it was never built.
+Two things are new:
+
+- **Claude's numbers are checked.** Every number in the briefing must appear in the flagged data.
+  A wrong number gets Claude one more try; a second wrong draft is replaced by a template built
+  straight from the data.
+- **The graph pauses before anything is sent to Telegram.** A person reads the draft and the result
+  of the number check, then chooses approve, edit or reject. In n8n this was the optional Stage 5
+  approval step, and it was never built.
 
 ## The graph
 
@@ -17,12 +22,15 @@ flowchart TD
     find_gaps --> flag_newest
     flag_newest -. "2+ short" .-> write_briefing
     flag_newest -. "quiet" .-> log_run
-    write_briefing --> human_review
+    write_briefing --> check_numbers
+    check_numbers -. "wrong number, 1st draft" .-> write_briefing
+    check_numbers -. "passed, or template" .-> human_review
     human_review -. "approve / edit" .-> send_telegram
     human_review -. "reject" .-> log_run
     send_telegram --> log_run
     log_run --> END([end])
     style human_review fill:#ffe9a8,stroke:#b38600
+    style check_numbers fill:#d6f0dd,stroke:#2e7d4f
 ```
 
 Dotted arrows are conditional edges: a small function decides which way to go.
@@ -84,7 +92,49 @@ improvement: n8n retried every error, so your broken-key test tried a wrong key 
 `is_temporary()` only retries errors that can fix themselves (no connection, rate limit, server error).
 A wrong key fails at once.
 
-### 5. `human_review`  (new: the interrupt)
+On a second draft (see `check_numbers`), the message also holds Claude's first draft and names the
+numbers that were wrong. The tokens of both drafts are added up for the log.
+
+### 5. `check_numbers`  (new: checking Claude's numbers)
+The prompt tells Claude to use only numbers from the data. In Stage 3 you checked that by reading
+three runs by hand. This node checks it on every run:
+
+1. It pulls every number out of the briefing with a regular expression. Dates (`2026-11-23`) and
+   times (`11:00`) are taken whole first, so `11:00` is one value, not the numbers 11 and 00.
+2. It looks each one up in the flagged intervals: the date, the interval start, every number field,
+   and the count of flagged intervals (for "1 interval short"). Number fields count without their
+   minus sign, because the prompt asks for the gap as `8.3`, not `-8.3`.
+3. Anything it can't find is a mismatch.
+
+| Result | Next node | Line the reviewer sees |
+| --- | --- | --- |
+| First draft passes | `human_review` | `Number check: passed. Every number is in the flagged data.` |
+| First draft has a mismatch | `write_briefing` again, with the wrong numbers named | (none yet) |
+| Second draft passes | `human_review` | `Number check: passed on the second draft. The first draft had numbers not in the data: 7.1.` |
+| Second draft has a mismatch too | `human_review`, with Claude's text replaced by the template | `Number check: FAILED twice (not in the data: 6.4). Claude's briefing was replaced with the numbers-only template.` |
+
+The numbers-only template, for the 11:00 interval:
+
+```
+Staffing briefing 2026-11-23: 1 interval short.
+11:00 - 8.3 agents short (adherence and volume): 27 logged in, 35.3 needed, 30 scheduled; 180 contacts, 150 forecast.
+Numbers only: the written briefing failed the number check twice.
+```
+
+It suggests no action, because choosing the action wording is Claude's job. The reviewer can add
+one with edit.
+
+What the check can't see: it confirms that every number *appears* in the data, not that it sits
+next to the right label. If Claude wrote "35.3 agents short" (the required agents, not the gap), 35.3
+is in the data and the check passes. Numbers written as words ("one interval") are not checked
+either. The reviewer is still the last check.
+
+### Conditional edge `route_after_check`
+A mismatch in the first draft goes back to `write_briefing`; everything else goes to `human_review`.
+This is the graph's only loop. `MAX_DRAFTS = 2` ends it after one retry, so a stubborn mistake
+can't keep calling Claude (and spending money).
+
+### 6. `human_review`  (new: the interrupt)
 This is the pause. The node calls `interrupt({...draft...})`, and three things happen:
 
 1. LangGraph stops the run and saves the whole state in the **checkpointer** (here `InMemorySaver`).
@@ -92,8 +142,9 @@ This is the pause. The node calls `interrupt({...draft...})`, and three things h
 3. The run waits until someone calls `graph.invoke(Command(resume=answer), config)` with the same
    `thread_id`. Then `interrupt()` returns `answer`, and the node carries on.
 
-The command-line runner (`main()`) shows the draft and asks `[a]pprove and send, [e]dit, or [r]eject?`.
-Edit replaces the briefing text with what you type.
+The command-line runner (`main()`) shows the draft, then the number check line, and asks
+`[a]pprove and send, [e]dit, or [r]eject?`. Edit replaces the briefing text with what you type.
+Edited text is not number-checked again: it is the reviewer's own.
 
 One trap to know: **on resume, LangGraph runs the node again from its first line.** It does not
 continue in the middle of the function. That is why nothing in `human_review` comes before
@@ -106,12 +157,12 @@ the pause lives in the graph itself, not in how it is started.
 ### Conditional edge `route_after_review`
 Approve or edit: go to `send_telegram`. Reject: go to `log_run`, nothing is sent.
 
-### 6. `send_telegram`  (n8n: Send a text message)
+### 7. `send_telegram`  (n8n: Send a text message)
 Posts the briefing through the Telegram Bot API, using `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
 from the environment. Same retry policy as `write_briefing`. With `--dry-run` it prints the message
 instead and logs `sent: no`.
 
-### 7. `log_run`  (n8n: Make log line + Convert to File + Write File to Disk)
+### 8. `log_run`  (n8n: Make log line + Convert to File + Write File to Disk)
 Appends one line to `logs/langgraph_runs.csv` with the same columns as `logs/runs.csv`:
 run_time, status, newest_interval, flagged, sent, input_tokens, output_tokens, error_node.
 It is a separate file so the n8n log and its daily summary stay unchanged.
@@ -187,6 +238,7 @@ python scripts/make_intraday_data.py
 | Data between steps | A list of items per node | One shared state dict |
 | Branching | If node | Conditional edge (a function that returns a node name) |
 | Retries | "Retry on fail" on the node, every error | `RetryPolicy` on the node, with `retry_on` to pick which errors |
+| Checking Claude's numbers | A prompt rule, and reading 3 runs by hand (Stage 3) | `check_numbers` on every run: one retry naming the wrong numbers, then a numbers-only template |
 | Human approval | Telegram "send and wait for response" (not built) | `interrupt()` + checkpointer, built |
 | Schedule | Schedule Trigger | Not included. A scheduled run would sit waiting at the interrupt with no one at the keyboard; that needs a saved checkpointer (for example SQLite) and a second command to resume. |
 | Credentials | Stored in n8n | Environment variables for the session |

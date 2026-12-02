@@ -19,9 +19,18 @@ import briefing_graph as bg
 FULL_DAY = bg.DATA_FILE
 
 
+# A correct briefing for the 11:00 interval, and one with a wrong gap (7.1 instead of 8.3).
+GOOD = ("Staffing briefing 2026-11-23: 1 interval short.\n"
+        "11:00 - 8.3 agents short (adherence and volume): "
+        "Suggest moving agents from offline work to the phones.")
+WRONG = GOOD.replace("8.3", "7.1")
+
+
 class FakeClaude:
-    """Stands in for ask_claude(): remembers what it was sent, returns a fixed briefing."""
-    def __init__(self, error=None):
+    """Stands in for ask_claude(): remembers what it was sent and returns the replies it was
+    given, one per call (the last one repeats). Each call 'costs' 900 input and 120 output tokens."""
+    def __init__(self, replies=(GOOD,), error=None):
+        self.replies = list(replies)
         self.calls = []
         self.error = error
 
@@ -29,7 +38,7 @@ class FakeClaude:
         self.calls.append((system, user))
         if self.error:
             raise self.error
-        return "Staffing briefing 2026-11-23: 1 interval short.", 900, 120
+        return self.replies[min(len(self.calls), len(self.replies)) - 1], 900, 120
 
 
 class FakeTelegram:
@@ -75,6 +84,10 @@ class GraphTest(unittest.TestCase):
     def run_until_pause(self, csv_path):
         return self.graph.invoke({"csv_path": str(csv_path), "dry_run": False}, self.config)
 
+    def flagged_at_11(self):
+        state = bg.find_gaps(bg.load_data({"csv_path": str(self.up_to_11)}))
+        return bg.flag_intervals(state["intervals"])
+
     # --- the gap maths, same check as Stage 2 -------------------------------------
 
     def test_all_flagged_intervals_match_stage_2(self):
@@ -118,7 +131,7 @@ class GraphTest(unittest.TestCase):
     def test_approve_sends_and_logs(self):
         self.run_until_pause(self.up_to_11)
         result = self.graph.invoke(Command(resume={"action": "approve"}), self.config)
-        self.assertEqual(self.telegram.sent, ["Staffing briefing 2026-11-23: 1 interval short."])
+        self.assertEqual(self.telegram.sent, [GOOD])
         self.assertTrue(result["sent"])
         self.assertEqual(len(self.claude.calls), 1)  # resuming did not call Claude again
         self.assertEqual(self.log_lines()[0][1:], ["ok", "11:00", "1", "yes", "900", "120", ""])
@@ -143,6 +156,61 @@ class GraphTest(unittest.TestCase):
         # What main() uses for the error alert: the node that was running when it broke.
         self.assertEqual(self.graph.get_state(self.config).next, ("write_briefing",))
         self.assertEqual(len(bg.ask_claude.calls), 1)  # not a temporary error: no retry
+
+    # --- the number check ------------------------------------------------------------
+
+    def test_numbers_not_in_data(self):
+        flagged = self.flagged_at_11()
+        self.assertEqual(bg.numbers_not_in_data(GOOD, flagged), [])
+        self.assertEqual(bg.numbers_not_in_data(WRONG, flagged), ["7.1"])
+        # A minus sign or "27.0" for 27 is fine; a time counts as one value, not 11 and 00.
+        self.assertEqual(bg.numbers_not_in_data("11:00 gap -8.3, 27.0 logged in", flagged), [])
+        # Wrong date, an interval that was not flagged, and 12 (reported once).
+        self.assertEqual(bg.numbers_not_in_data("2026-11-24 at 10:30: 12 short, 12 again", flagged),
+                         ["2026-11-24", "10:30", "12"])
+
+    def test_template_passes_its_own_check(self):
+        flagged = self.flagged_at_11()
+        template = bg.numbers_only_briefing(flagged)
+        self.assertEqual(template.splitlines()[:2], [
+            "Staffing briefing 2026-11-23: 1 interval short.",
+            "11:00 - 8.3 agents short (adherence and volume): 27 logged in, 35.3 needed, "
+            "30 scheduled; 180 contacts, 150 forecast.",
+        ])
+        self.assertEqual(bg.numbers_not_in_data(template, flagged), [])
+
+    def test_check_passes_first_time(self):
+        draft = self.run_until_pause(self.up_to_11)["__interrupt__"][0].value
+        self.assertEqual(draft["briefing"], GOOD)
+        self.assertEqual(draft["number_check"],
+                         "Number check: passed. Every number is in the flagged data.")
+        self.assertEqual(len(self.claude.calls), 1)
+
+    def test_wrong_number_gets_one_retry_naming_it(self):
+        self.claude = bg.ask_claude = FakeClaude(replies=[WRONG, GOOD])
+        draft = self.run_until_pause(self.up_to_11)["__interrupt__"][0].value
+        self.assertEqual(len(self.claude.calls), 2)
+        retry_message = self.claude.calls[1][1]
+        self.assertIn("not in the data: 7.1.", retry_message)  # the wrong number is named
+        self.assertIn(WRONG, retry_message)                    # Claude sees its first draft
+        self.assertIn('"gap": -8.3', retry_message)            # and still has the data
+        self.assertEqual(draft["briefing"], GOOD)
+        self.assertEqual(draft["number_check"], "Number check: passed on the second draft. "
+                         "The first draft had numbers not in the data: 7.1.")
+        self.graph.invoke(Command(resume={"action": "approve"}), self.config)
+        self.assertEqual(self.telegram.sent, [GOOD])
+        self.assertEqual(self.log_lines()[0][5:7], ["1800", "240"])  # both drafts' tokens
+
+    def test_two_wrong_drafts_fall_back_to_template(self):
+        self.claude = bg.ask_claude = FakeClaude(replies=[WRONG, GOOD.replace("8.3", "6.4")])
+        draft = self.run_until_pause(self.up_to_11)["__interrupt__"][0].value
+        self.assertEqual(len(self.claude.calls), 2)  # one retry, never a third draft
+        template = bg.numbers_only_briefing(self.flagged_at_11())
+        self.assertEqual(draft["briefing"], template)
+        self.assertEqual(draft["number_check"], "Number check: FAILED twice (not in the data: 6.4). "
+                         "Claude's briefing was replaced with the numbers-only template.")
+        self.graph.invoke(Command(resume={"action": "approve"}), self.config)
+        self.assertEqual(self.telegram.sent, [template])
 
     # --- which errors get a retry ---------------------------------------------------
 
