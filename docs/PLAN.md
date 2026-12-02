@@ -252,5 +252,8 @@ agreed exception to "Yll builds every node": Claude Code built that workflow thr
     `resume <run_id>` (draft and number check, then approve, edit or reject; never calls Claude
     again), plus `draw`. The database is git-ignored (`logs/`, and `*.db` anywhere). 18 tests,
     all on a real SQLite file, including a restart test: pause a run, build a new graph on the
-    same file, resume. Checked across five separate processes with fake Claude and Telegram;
-    not yet run with real Claude and Telegram.
+    same file, resume. Checked across five separate processes with fake Claude and Telegram.
+    Real run: `run` in one PowerShell window (with the Anthropic key), window closed; then in a
+    new window without the Anthropic key, `pending` listed it and `resume` sent the briefing to
+    Telegram after Yll approved. The log line carried the first window's tokens (588 input,
+    63 output), and `pending` was empty afterwards.
