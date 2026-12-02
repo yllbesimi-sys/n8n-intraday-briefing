@@ -229,11 +229,19 @@ agreed exception to "Yll builds every node": Claude Code built that workflow thr
     structure, not facts.
   - To undo: delete the API key in n8n, delete `N8N_API_KEY` in Windows, and run
     `claude mcp remove n8n-mcp -s local`.
-- Stage 8 (optional, branch `langgraph-briefing`): in progress. The briefing rebuilt as a LangGraph
+- Stage 8 (optional, branch `langgraph-briefing`): done. The briefing rebuilt as a LangGraph
   graph in `langgraph_briefing/` (Claude Code wrote it; explained node by node in its README), with
   an `interrupt()` approval step before Telegram (approve, edit or reject), and a `check_numbers`
   node: every number in Claude's briefing must be in the flagged data, with one retry naming the
   wrong numbers, then a numbers-only template; the reviewer sees whether the check passed. Same gap
   maths (all 30 intervals match `staffing_gap.js`), same prompt file, log in
-  `logs/langgraph_runs.csv`. 14 unit tests pass with fakes; a quiet end-to-end run works. Still to
-  do: a real run with Claude and Telegram.
+  `logs/langgraph_runs.csv`. 15 unit tests pass with fakes. Real run (`--interval 11:00` data):
+  Yll approved the draft, the number check passed on the first draft, and the briefing arrived in
+  Telegram (588 input, 63 output tokens).
+  - Bugs on the way: the first try had no keys set in that PowerShell window (the run stopped at
+    `write_briefing`, named and logged as designed); then Telegram answered "400 Bad Request" with
+    no reason, because the code dropped Telegram's explanation. `post_to_telegram` now shows it
+    (e.g. "chat not found"), which found a typo in the chat ID.
+  - Learned: environment variables only exist in the PowerShell window that set them; n8n
+    credentials can't be read from outside n8n, so the script needs its own copy of each value; the
+    tests expect the full-day data file, so restore it after an `--interval` run.

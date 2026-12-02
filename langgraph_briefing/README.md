@@ -209,7 +209,9 @@ python scripts/make_intraday_data.py --interval 11:00
 .venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py --dry-run
 ```
 
-To send for real, also set the Telegram values, then run without `--dry-run`:
+To send for real, also set the Telegram values. Get the chat ID from the Telegram node in n8n, and
+the bot token from @BotFather (`/mybots`, your bot, API Token), because n8n doesn't show saved
+credentials again.
 
 ```powershell
 $env:TELEGRAM_BOT_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Telegram bot token')).Password
@@ -219,11 +221,20 @@ $env:TELEGRAM_BOT_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureS
 $env:TELEGRAM_CHAT_ID = Read-Host 'Telegram chat ID'
 ```
 
+Check Telegram on its own first. This sends a test message and doesn't call Claude. If it fails,
+the last line gives Telegram's reason, for example `Bad Request: chat not found` (a typo in the chat ID):
+
+```powershell
+.venv-langgraph\Scripts\python -c "import sys; sys.path.insert(0, 'langgraph_briefing'); import briefing_graph as bg; bg.post_to_telegram('Test from the LangGraph briefing')"
+```
+
+Then run without `--dry-run`:
+
 ```powershell
 .venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py
 ```
 
-Afterwards, bring back the full-day data file:
+Afterwards, bring back the full-day data file (the tests expect it):
 
 ```powershell
 python scripts/make_intraday_data.py

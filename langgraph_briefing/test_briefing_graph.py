@@ -7,10 +7,13 @@ Run from the project folder:
 """
 
 import csv
+import io
+import os
 import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest import mock
 
 from langgraph.types import Command
 
@@ -211,6 +214,23 @@ class GraphTest(unittest.TestCase):
                          "Claude's briefing was replaced with the numbers-only template.")
         self.graph.invoke(Command(resume={"action": "approve"}), self.config)
         self.assertEqual(self.telegram.sent, [template])
+
+    # --- Telegram errors -------------------------------------------------------------
+
+    def test_telegram_error_shows_telegrams_reason(self):
+        real_post = self.saved[2]  # setUp swapped in the fake; this test needs the real one
+        body = io.BytesIO(b'{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}')
+        refused = urllib.error.HTTPError("https://api.telegram.org/bot123:fake/sendMessage",
+                                         400, "Bad Request", None, body)
+        self.addCleanup(refused.close)
+        env = {"TELEGRAM_BOT_TOKEN": "123:fake", "TELEGRAM_CHAT_ID": "42"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("urllib.request.urlopen", side_effect=refused):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                real_post("hello")
+        self.assertEqual(str(caught.exception), "HTTP Error 400: Bad Request: chat not found")
+        self.assertNotIn("123:fake", str(caught.exception))  # the token never shows
+        self.assertFalse(bg.is_temporary(caught.exception))  # a wrong chat ID is not retried
 
     # --- which errors get a retry ---------------------------------------------------
 

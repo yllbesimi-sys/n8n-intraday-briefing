@@ -126,8 +126,20 @@ def post_to_telegram(text: str) -> None:
         raise RuntimeError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the environment first")
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode()
-    with urllib.request.urlopen(url, data=data, timeout=30) as response:
-        reply = json.load(response)
+    try:
+        with urllib.request.urlopen(url, data=data, timeout=30) as response:
+            reply = json.load(response)
+    except urllib.error.HTTPError as error:
+        # Telegram says what went wrong in the reply body, e.g. "Bad Request: chat not found".
+        # Use that as the error message, instead of just "Bad Request".
+        # (The URL holds the bot token, so it is never put in the message.)
+        try:
+            description = json.load(error).get("description")
+        except ValueError:
+            description = None
+        if description:
+            error.msg = description
+        raise  # the same error, so is_temporary() still sees its code (429, 5xx)
     if not reply.get("ok"):
         raise RuntimeError(f"Telegram refused the message: {reply.get('description')}")
 
