@@ -31,7 +31,8 @@ Secrets: nothing is read from a file. The Anthropic SDK reads ANTHROPIC_API_KEY 
 environment; Telegram uses TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from the environment.
 
 Paused runs are saved in logs/checkpoints.db (SQLite), so the approval can happen later,
-from a new PowerShell window, even after a restart.
+from a new PowerShell window, even after a restart. But not much later: a run paused for
+more than 30 minutes has expired, and resume refuses it and logs it as expired.
 
 Run it from the project folder, with python = .venv-langgraph\\Scripts\\python:
     python langgraph_briefing\\briefing_graph.py run [--dry-run]   run until the approval pause, print the run id
@@ -51,7 +52,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TypedDict
 
@@ -81,6 +82,10 @@ TARGET_OCCUPANCY = 0.85  # agents should be busy 85% of the time, not 100%
 VOLUME_LIMIT = 1.10      # more than 110% of forecast counts as a volume problem
 FLAG_AT = -2             # the n8n Filter: gap <= -2 (2 or more agents short)
 MAX_DRAFTS = 2           # write_briefing runs at most twice: the first draft and one retry
+# How long a paused run can wait for approval. One interval: after 30 minutes the next
+# interval's data is in and this briefing is out of date. (Same idea as reporting only the
+# newest interval: a problem is reported when it is current, not later.)
+EXPIRE_AFTER = timedelta(minutes=30)
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +105,7 @@ class BriefingState(TypedDict, total=False):
     output_tokens: int     # write_briefing: tokens Claude wrote, thinking included, all drafts
     mismatch: list[str]    # check_numbers: numbers in the latest draft that are not in the data
     number_check: str      # check_numbers: the line the reviewer sees, e.g. "Number check: passed."
-    decision: str          # human_review: "approve", "edit" or "reject"
+    decision: str          # human_review: "approve", "edit", "reject" or "expired"
     sent: bool             # send_telegram: True once Telegram accepted the message
 
 
@@ -394,6 +399,8 @@ def human_review(state: BriefingState) -> dict:
         return {"decision": "approve"}
     if action == "edit":  # the person's own text: it is not number-checked again
         return {"decision": "edit", "briefing": answer["text"]}
+    if action == "expire":  # sent by expire_run() for a run that waited too long, not by a person
+        return {"decision": "expired"}
     return {"decision": "reject"}
 
 
@@ -408,9 +415,10 @@ def send_telegram(state: BriefingState) -> dict:
 
 def log_run(state: BriefingState) -> dict:
     """n8n: 'Make log line' -> Convert to File -> Write File to Disk (append).
-    Same columns as logs/runs.csv; status is always 'ok' here, failures are logged by main()."""
+    Same columns as logs/runs.csv. Status is 'ok', or 'expired' for a run that waited too
+    long for approval. Failures are logged by report_failure()."""
     write_log_line(
-        status="ok",
+        status="expired" if state.get("decision") == "expired" else "ok",
         newest_interval=state.get("newest_interval", ""),
         flagged=len(state.get("flagged", [])),
         sent=state.get("sent", False),
@@ -449,8 +457,8 @@ def route_after_check(state: BriefingState) -> str:
 
 
 def route_after_review(state: BriefingState) -> str:
-    """Approved or edited -> send. Rejected -> log the run, send nothing."""
-    return "log_run" if state["decision"] == "reject" else "send_telegram"
+    """Approved or edited -> send. Rejected or expired -> log the run, send nothing."""
+    return "log_run" if state["decision"] in ("reject", "expired") else "send_telegram"
 
 
 # ---------------------------------------------------------------------------
@@ -524,25 +532,39 @@ def start_run(graph, run_id: str, csv_path: str, dry_run: bool) -> dict:
     return graph.invoke({"csv_path": csv_path, "dry_run": dry_run}, config_for(run_id))
 
 
+def utc_now() -> datetime:
+    """The time now, in UTC like the checkpointer's timestamps.
+    A function of its own so the tests can set the clock (30 minutes later, for example)."""
+    return datetime.now(timezone.utc)
+
+
 def waiting_for_approval(graph, run_id: str) -> dict | None:
     """The draft a paused run is waiting on, or None if the run is not waiting
     (it finished, it failed, or there is no run with that id).
 
     get_state() reads the run's latest saved state from the checkpointer. A run paused by
-    interrupt() has the value it handed out in snapshot.interrupts."""
+    interrupt() has the value it handed out in snapshot.interrupts, and created_at says when
+    that state was saved: the moment the run paused."""
     snapshot = graph.get_state(config_for(run_id))
     if not snapshot.interrupts:
         return None
+    paused_at = datetime.fromisoformat(snapshot.created_at)
     return {
         **snapshot.interrupts[0].value,  # briefing, newest_interval, number_check
         "run_id": run_id,
         "dry_run": snapshot.values.get("dry_run", False),
+        "paused_at": paused_at,
+        "expired": utc_now() - paused_at > EXPIRE_AFTER,  # exactly 30 minutes still counts
     }
 
 
 def pending_runs(graph) -> list[dict]:
     """Every run in the checkpoint file that is waiting for approval, oldest first.
-    checkpointer.list(None) goes through every saved state of every run."""
+    checkpointer.list(None) goes through every saved state of every run.
+
+    The run ids are all collected first, and only then is each run's state read. While
+    SqliteSaver is still listing, it holds a lock on the file, so calling get_state() inside
+    that loop would wait for the lock forever."""
     run_ids = {saved.config["configurable"]["thread_id"] for saved in graph.checkpointer.list(None)}
     drafts = [waiting_for_approval(graph, run_id) for run_id in sorted(run_ids)]
     return [draft for draft in drafts if draft]
@@ -554,6 +576,14 @@ def resume_run(graph, run_id: str, answer: dict) -> dict:
     This never calls Claude again: only human_review and the nodes after it run.
     write_briefing's briefing and token counts come out of the checkpoint file."""
     return graph.invoke(Command(resume=answer), config_for(run_id))
+
+
+def expire_run(graph, run_id: str) -> dict:
+    """End a paused run that waited too long. It goes through the graph like a reject
+    (human_review -> log_run, nothing sent), but the log says 'expired'. Because it really
+    ends the run, the saved state says it is finished: pending stops listing it, and a second
+    resume finds nothing to do instead of logging it twice."""
+    return resume_run(graph, run_id, {"action": "expire"})
 
 
 # ---------------------------------------------------------------------------
@@ -630,6 +660,16 @@ def cmd_resume(graph, args) -> int:
         print(f"Run {args.run_id} is not waiting for approval. "
               "The pending command lists the runs that are.", file=sys.stderr)
         return 1
+    if draft["expired"]:
+        try:
+            expire_run(graph, args.run_id)
+        except Exception as error:
+            return report_failure(graph, args.run_id, error, draft["dry_run"])
+        minutes = int(EXPIRE_AFTER.total_seconds() // 60)
+        print(f"Run {args.run_id} expired: it paused at {draft['paused_at'].astimezone():%H:%M}, "
+              f"more than {minutes} minutes ago, so its briefing is out of date. "
+              "Nothing was sent. Logged as expired.", file=sys.stderr)
+        return 1
     answer = ask_person(draft)
     try:
         result = resume_run(graph, args.run_id, answer)
@@ -646,7 +686,8 @@ def cmd_pending(graph, args) -> int:
         print("No runs are waiting for approval.")
     for run in runs:
         dry = "  (dry run)" if run["dry_run"] else ""
-        print(f"{run['run_id']}  interval {run['newest_interval']}  {run['number_check']}{dry}")
+        expired = "  (expired: resume will refuse it)" if run["expired"] else ""
+        print(f"{run['run_id']}  interval {run['newest_interval']}  {run['number_check']}{dry}{expired}")
     return 0
 
 

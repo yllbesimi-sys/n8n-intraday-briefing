@@ -7,12 +7,15 @@ Run from the project folder:
     .venv-langgraph\\Scripts\\python -m unittest discover -s langgraph_briefing -v
 """
 
+import argparse
+import contextlib
 import csv
 import io
 import os
 import tempfile
 import unittest
 import urllib.error
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -261,6 +264,60 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(pending[0]["newest_interval"], "11:00")
         self.assertIsNone(bg.waiting_for_approval(self.graph, finished))
         self.assertIsNone(bg.waiting_for_approval(self.graph, "run-that-does-not-exist"))
+
+    # --- runs that waited too long ------------------------------------------------------
+
+    def pause_a_run(self):
+        """Start a run that pauses for approval. Returns its id and when it paused."""
+        run_id = bg.new_run_id()
+        bg.start_run(self.graph, run_id, str(self.up_to_11), False)
+        return run_id, bg.waiting_for_approval(self.graph, run_id)["paused_at"]
+
+    def resume_at(self, run_id, clock, answer=None):
+        """The resume command, run as if the time were `clock`. With answer=None the person
+        must not even be asked. Returns the exit code and everything it printed."""
+        if answer:
+            ask = mock.Mock(return_value=answer)
+        else:
+            ask = mock.Mock(side_effect=AssertionError("the person was asked about this run"))
+        printed = io.StringIO()
+        with mock.patch.object(bg, "utc_now", return_value=clock), \
+                mock.patch.object(bg, "ask_person", ask), \
+                contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            code = bg.cmd_resume(self.graph, argparse.Namespace(run_id=run_id))
+        return code, printed.getvalue()
+
+    def test_resume_refuses_a_run_older_than_30_minutes(self):
+        run_id, paused_at = self.pause_a_run()
+        code, printed = self.resume_at(run_id, paused_at + timedelta(minutes=31))
+        self.assertEqual(code, 1)
+        self.assertIn(f"Run {run_id} expired", printed)
+        self.assertEqual(self.telegram.sent, [])     # nothing sent
+        self.assertEqual(len(self.claude.calls), 1)  # only the draft from before the pause
+        # Logged once as expired, with what the draft cost.
+        self.assertEqual(self.log_lines()[0][1:], ["expired", "11:00", "1", "no", "900", "120", ""])
+        # The run is finished now: pending doesn't list it, and a second try logs nothing new.
+        self.assertEqual(bg.pending_runs(self.graph), [])
+        code, printed = self.resume_at(run_id, paused_at + timedelta(minutes=32))
+        self.assertEqual(code, 1)
+        self.assertIn("is not waiting for approval", printed)
+        self.assertEqual(len(self.log_lines()), 1)
+
+    def test_resume_still_works_at_exactly_30_minutes(self):
+        run_id, paused_at = self.pause_a_run()
+        code, _ = self.resume_at(run_id, paused_at + timedelta(minutes=30), {"action": "approve"})
+        self.assertEqual(code, 0)
+        self.assertEqual(self.telegram.sent, [GOOD])
+        self.assertEqual(self.log_lines()[0][1], "ok")
+
+    def test_pending_marks_expired_runs(self):
+        run_id, paused_at = self.pause_a_run()
+        self.assertFalse(bg.pending_runs(self.graph)[0]["expired"])  # just paused
+        with mock.patch.object(bg, "utc_now", return_value=paused_at + timedelta(minutes=31)):
+            pending = bg.pending_runs(self.graph)
+        # Still listed (only resume ends it), but marked, so the person knows not to bother.
+        self.assertEqual([run["run_id"] for run in pending], [run_id])
+        self.assertTrue(pending[0]["expired"])
 
     def test_run_ids_are_unique(self):
         self.assertEqual(len({bg.new_run_id() for _ in range(50)}), 50)

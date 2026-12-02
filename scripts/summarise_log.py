@@ -57,6 +57,8 @@ def main():
 
     ok_runs = [r for r in runs if r["status"] == "ok"]
     error_runs = [r for r in runs if r["status"] == "error"]
+    # Only in the LangGraph log: paused runs nobody approved within 30 minutes.
+    expired_runs = [r for r in runs if r["status"] == "expired"]
     sent = [r for r in ok_runs if r["sent"] == "yes"]
     # Quiet means nothing was flagged, so Claude and Telegram were skipped on purpose.
     quiet = [r for r in ok_runs if r["flagged"] == "0"]
@@ -75,7 +77,10 @@ def main():
 
     print(f"Run log: {log_file}")
     print(f"Period:          {first} to {last}")
-    print(f"Runs:            {len(runs)}  (ok {len(ok_runs)}, error {len(error_runs)})")
+    counts = f"ok {len(ok_runs)}, error {len(error_runs)}"
+    if expired_runs:
+        counts += f", expired {len(expired_runs)}"
+    print(f"Runs:            {len(runs)}  ({counts})")
     print(f"Briefings sent:  {len(sent)}")
     print(f"Quiet runs:      {len(quiet)}")
     if flagged_not_sent:

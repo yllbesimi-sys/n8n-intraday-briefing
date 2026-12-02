@@ -143,8 +143,9 @@ This is the pause. The node calls `interrupt({...draft...})`, and three things h
 2. `graph.invoke(...)` returns to the caller with the draft under the key `"__interrupt__"`. The
    `run` command prints the run id and exits.
 3. The run waits until someone calls `graph.invoke(Command(resume=answer), config)` with the same
-   run id. That is the `resume` command, maybe hours later, in a new PowerShell window. Then
-   `interrupt()` returns `answer`, and the node carries on.
+   run id. That is the `resume` command, maybe in a new PowerShell window, but within 30
+   minutes (see "Runs that wait too long" below). Then `interrupt()` returns `answer`, and the
+   node carries on.
 
 `resume <run_id>` shows the saved draft, then the number check line, and asks
 `[a]pprove and send, [e]dit, or [r]eject?`. Edit replaces the briefing text with what you type.
@@ -159,7 +160,7 @@ before sending, but `interrupt()` can also hand a value back (approve, reject, o
 the pause lives in the graph itself, not in how it is started.
 
 ### Conditional edge `route_after_review`
-Approve or edit: go to `send_telegram`. Reject: go to `log_run`, nothing is sent.
+Approve or edit: go to `send_telegram`. Reject or expired: go to `log_run`, nothing is sent.
 
 ### 7. `send_telegram`  (n8n: Send a text message)
 Posts the briefing through the Telegram Bot API, using `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
@@ -170,8 +171,10 @@ it prints the message instead and logs `sent: no`. The dry-run choice is saved w
 ### 8. `log_run`  (n8n: Make log line + Convert to File + Write File to Disk)
 Appends one line to `logs/langgraph_runs.csv` with the same columns as `logs/runs.csv`:
 run_time, status, newest_interval, flagged, sent, input_tokens, output_tokens, error_node.
+Status is `ok`, `error` (see below), or `expired` for a run nobody approved within 30 minutes.
 It is a separate file so the n8n log and its daily summary stay unchanged.
-`python scripts/summarise_log.py logs/langgraph_runs.csv` summarises it.
+`python scripts/summarise_log.py logs/langgraph_runs.csv` summarises it, with expired runs
+counted separately.
 
 ### When something fails  (n8n: the Error workflow)
 The `run` and `resume` commands both wrap the graph in `try/except`. After a failure,
@@ -200,6 +203,28 @@ when the program ended, so the person had to approve in the same program, at the
 - **The file is never committed.** It holds the briefings and this PC's folder path. It sits in
   `logs/`, which is git-ignored, and `.gitignore` also ignores `*.db` files anywhere.
 - **To start empty**, delete `logs/checkpoints.db`. Runs still waiting for approval are lost.
+- **SQLite locks the file while it lists.** `pending_runs()` collects all the run ids first and
+  only then reads each run's state. Reading a state inside the listing loop waits forever.
+
+## Runs that wait too long (30-minute expiry)
+
+A briefing is about the newest 30-minute interval. Once the next interval's data is in, it is out
+of date, so a paused run can be approved for 30 minutes (`EXPIRE_AFTER`) and no longer.
+
+- **How old is a run?** `waiting_for_approval()` reads `created_at` from the run's saved state:
+  the moment it paused, in UTC. It compares that with `utc_now()`. Exactly 30 minutes still counts;
+  30 minutes and one second is expired.
+- **`resume` refuses an expired run.** It doesn't show the draft or ask anything. It says when the
+  run paused and that nothing was sent, then exits with code 1.
+- **And marks it expired in the log.** `expire_run()` resumes the run with the answer
+  `{"action": "expire"}`. `human_review` turns that into the decision `expired`,
+  `route_after_review` sends it to `log_run` like a reject, and `log_run` writes status `expired`,
+  with the tokens the draft cost. Because this really ends the run, `pending` stops listing it,
+  and a second `resume` says it is not waiting instead of logging it twice.
+- **`pending` still lists an expired run until someone resumes it**, marked
+  `(expired: resume will refuse it)`. `pending` only reads; it never writes to the log.
+- **The tests set the clock.** `utc_now()` is its own function so a test can make it return
+  "paused time + 31 minutes" without waiting half an hour.
 
 ## How to run it
 
@@ -246,7 +271,8 @@ List the runs waiting for approval, at any time, from any PowerShell window:
 
 Review one: it shows the draft and the number check, then asks approve, edit or reject. Put the
 run id from `run` or `pending` in place of `<run_id>`. This doesn't call Claude, so it doesn't
-need the Anthropic key. A dry run prints the message instead of sending it.
+need the Anthropic key. A dry run prints the message instead of sending it. Do it within 30
+minutes of `run`: after that the run has expired, and `resume` refuses it.
 
 ```powershell
 .venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py resume <run_id>
@@ -295,7 +321,7 @@ python scripts/make_intraday_data.py
 | Branching | If node | Conditional edge (a function that returns a node name) |
 | Retries | "Retry on fail" on the node, every error | `RetryPolicy` on the node, with `retry_on` to pick which errors |
 | Checking Claude's numbers | A prompt rule, and reading 3 runs by hand (Stage 3) | `check_numbers` on every run: one retry naming the wrong numbers, then a numbers-only template |
-| Human approval | Telegram "send and wait for response" (not built) | `interrupt()` + a SQLite checkpointer: `run` pauses and exits, `resume <run_id>` approves later, even after a restart |
+| Human approval | Telegram "send and wait for response" (not built) | `interrupt()` + a SQLite checkpointer: `run` pauses and exits, `resume <run_id>` approves later, even after a restart, within 30 minutes; older runs expire and are logged as `expired` |
 | Where a paused run waits | n8n's own database (not built here) | `logs/checkpoints.db`, git-ignored; `pending` lists what is waiting |
 | Schedule | Schedule Trigger | Not included, but now possible: a scheduled `run` (Windows Task Scheduler, for example) pauses and exits, and a person runs `pending` and `resume` later |
 | Credentials | Stored in n8n | Environment variables for the session |

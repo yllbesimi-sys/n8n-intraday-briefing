@@ -257,3 +257,12 @@ agreed exception to "Yll builds every node": Claude Code built that workflow thr
     new window without the Anthropic key, `pending` listed it and `resume` sent the briefing to
     Telegram after Yll approved. The log line carried the first window's tokens (588 input,
     63 output), and `pending` was empty afterwards.
+  - Follow-up (branch `langgraph-expiry`): a paused run expires after 30 minutes (one interval;
+    after that the briefing is out of date). `resume` refuses an expired run without asking,
+    ends it through the graph (`expire` answer -> decision `expired` -> `log_run`) and logs it
+    with status `expired`, so it leaves `pending` and is logged once. `pending` marks expired runs.
+    `scripts/summarise_log.py` counts expired runs. 21 tests, including the clock set to 31
+    minutes (refused and logged) and exactly 30 minutes (still resumes). Not tried in a real run
+    yet.
+  - Learned: SqliteSaver locks the file while `list()` is reading, so collect the run ids first
+    and read each run's state afterwards; reading inside the loop waits forever.
