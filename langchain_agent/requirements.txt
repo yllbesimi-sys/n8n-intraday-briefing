@@ -1,0 +1,5 @@
+# The packages the LangChain agent needs, at the versions it was tested with.
+# It reuses langgraph_briefing/briefing_graph.py, so it needs that folder's packages too.
+-r ../langgraph_briefing/requirements.txt
+langchain==1.5.2
+langchain-anthropic==1.7.13

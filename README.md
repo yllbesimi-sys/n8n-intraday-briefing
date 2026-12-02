@@ -118,6 +118,37 @@ a nightly summary of the run log, sent to Telegram (`workflows/stage-7-daily-sum
 
 The full comparison and setup are in [`docs/stage-7-mcp.md`](docs/stage-7-mcp.md).
 
+## The same data in Python: LangGraph and LangChain
+
+Two Python versions sit next to the n8n workflow. Both reuse the same gap maths, and both stop for
+a person before anything goes to Telegram.
+
+- [`langgraph_briefing/`](langgraph_briefing/README.md): the briefing rebuilt as a LangGraph graph.
+  It checks every number in Claude's briefing against the data, retries once, and pauses for approval
+  in a SQLite file, so the approval can happen later, from another window.
+- [`langchain_agent/`](langchain_agent/README.md): a LangChain agent (`create_agent`) that answers
+  questions like "which intervals were short today?" or "how bad was 11:00?". Claude picks from three
+  tools: read the CSV, calculate gaps (the LangGraph code), and send to Telegram, which always waits
+  for my approval.
+
+| | n8n | LangGraph | LangChain agent |
+|---|---|---|---|
+| Who decides the steps | I do, on the canvas | I do, in code: nodes and edges | Claude does, from the tools I give it |
+| Good for here | The scheduled briefing | The briefing with checks and a later approval | Questions nobody planned for |
+| Where the maths is | Code node | A Python node | A tool (the same Python function) |
+| Approval before sending | Possible, not built | `interrupt()` in a node I wrote | Middleware on one tool, a few lines |
+| Claude calls per run | One, only when an interval is flagged | The same, plus one retry after a wrong number | Two or more per question |
+
+**When I'd choose each:**
+
+- **n8n** when the steps are known and the job is mostly connecting services on a schedule: files,
+  Claude, Telegram, error alerts. Anyone can see each step and its data on the canvas.
+- **LangGraph** when the steps are known but need control a canvas makes awkward: a loop with a
+  limit, a check on Claude's output, a pause that survives a restart.
+- **LangChain `create_agent`** when the steps depend on the question. Claude chooses, but only from
+  a few tools I wrote, with the maths in code and anything that leaves the program behind approval.
+  It runs on LangGraph underneath, so it can grow into a graph if it needs more control.
+
 ## Run it yourself
 
 You need Windows with PowerShell, Node.js 20.19 to 24.x, Python 3, an Anthropic API key (set a
@@ -161,6 +192,8 @@ scripts/     data generator, Code-node JavaScript with tests, log summary, expor
 prompts/     the Claude prompt, versioned with a change log
 data/        the synthetic interval file
 docs/        build plan and screenshots
+langgraph_briefing/  the briefing as a LangGraph graph, with tests
+langchain_agent/     a LangChain agent for questions about the data, with tests
 start-n8n.ps1  starts n8n with file access limited to data/ and logs/
 ```
 

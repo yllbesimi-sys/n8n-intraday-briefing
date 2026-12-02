@@ -266,3 +266,15 @@ agreed exception to "Yll builds every node": Claude Code built that workflow thr
     yet.
   - Learned: SqliteSaver locks the file while `list()` is reading, so collect the run ids first
     and read each run's state afterwards; reading inside the loop waits forever.
+- Stage 9 (optional, branch `langchain-agent`): code and tests done, not tried in a real run yet.
+  A LangChain agent in `langchain_agent/` (Claude Code wrote it; explained in its README) that
+  answers questions about the interval data ("which intervals were short today?", "how bad was
+  11:00?"). Built with `create_agent` (langchain 1.5.2, langchain-anthropic 1.7.13, installed in
+  `.venv-langgraph`; nothing already there changed version). Three tools: `lookup_intervals`
+  (read-only CSV rows, file fixed in code), `calculate_gaps` (calls `find_gaps()` and
+  `flag_intervals()` from `langgraph_briefing`, so the maths stays in one place) and
+  `send_to_telegram` (`post_to_telegram()` from `langgraph_briefing`), guarded by
+  `HumanInTheLoopMiddleware`: approve, edit or reject before it runs. Same model and 1500-token cap
+  as the briefing. 21 tests with a fake chat model and a fake Telegram; with the guard removed, the
+  approval tests fail. The Stage 8 tests still pass. Main README has a short n8n vs LangGraph vs
+  LangChain comparison.
