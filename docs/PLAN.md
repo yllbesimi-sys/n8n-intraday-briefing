@@ -245,3 +245,12 @@ agreed exception to "Yll builds every node": Claude Code built that workflow thr
   - Learned: environment variables only exist in the PowerShell window that set them; n8n
     credentials can't be read from outside n8n, so the script needs its own copy of each value; the
     tests expect the full-day data file, so restore it after an `--interval` run.
+  - Follow-up (branch `langgraph-sqlite`): paused runs are saved in `logs/checkpoints.db` with a
+    SQLite checkpointer (`langgraph-checkpoint-sqlite` 3.1.3) instead of `InMemorySaver`, so the
+    approval no longer has to happen in the same program. The command line is split into `run`
+    (to the approval pause, prints the run id, exits), `pending` (runs waiting for approval) and
+    `resume <run_id>` (draft and number check, then approve, edit or reject; never calls Claude
+    again), plus `draw`. The database is git-ignored (`logs/`, and `*.db` anywhere). 18 tests,
+    all on a real SQLite file, including a restart test: pause a run, build a new graph on the
+    same file, resume. Checked across five separate processes with fake Claude and Telegram;
+    not yet run with real Claude and Telegram.

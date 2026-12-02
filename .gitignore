@@ -1,6 +1,13 @@
 # n8n run logs - created on every run, not part of the project
 logs/
 
+# LangGraph checkpoint files (logs/checkpoints.db): paused runs, briefings and this PC's
+# folder path. Already covered by logs/, listed again so they stay out if that rule changes.
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
 # Python virtual environment for the LangGraph version - recreate with pip install -r
 .venv-langgraph/
 __pycache__/

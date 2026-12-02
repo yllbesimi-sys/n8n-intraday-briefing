@@ -15,7 +15,7 @@ How LangGraph works, in three words: state, nodes, edges.
   - Edges  = which node runs next. A normal edge always goes to the same node; a
              conditional edge calls a small function that picks the next node (like n8n's If).
 
-The graph (run with --draw to print it as a Mermaid diagram):
+The graph (the draw command prints it as a Mermaid diagram):
 
   START -> load_data -> find_gaps -> flag_newest
   flag_newest     2+ agents short          -> write_briefing
@@ -30,10 +30,14 @@ The graph (run with --draw to print it as a Mermaid diagram):
 Secrets: nothing is read from a file. The Anthropic SDK reads ANTHROPIC_API_KEY from the
 environment; Telegram uses TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from the environment.
 
-Run it from the project folder:
-    .venv-langgraph\\Scripts\\python langgraph_briefing\\briefing_graph.py --dry-run
-    .venv-langgraph\\Scripts\\python langgraph_briefing\\briefing_graph.py
-    .venv-langgraph\\Scripts\\python langgraph_briefing\\briefing_graph.py --draw
+Paused runs are saved in logs/checkpoints.db (SQLite), so the approval can happen later,
+from a new PowerShell window, even after a restart.
+
+Run it from the project folder, with python = .venv-langgraph\\Scripts\\python:
+    python langgraph_briefing\\briefing_graph.py run [--dry-run]   run until the approval pause, print the run id
+    python langgraph_briefing\\briefing_graph.py pending           list the runs waiting for approval
+    python langgraph_briefing\\briefing_graph.py resume <run_id>   show the draft, then approve, edit or reject
+    python langgraph_briefing\\briefing_graph.py draw              print the graph as a Mermaid diagram
 """
 
 import argparse
@@ -42,6 +46,7 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 import urllib.error
 import urllib.parse
@@ -51,7 +56,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import anthropic
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, RetryPolicy, interrupt
 
@@ -61,6 +66,10 @@ PROMPT_FILE = PROJECT / "prompts" / "briefing.md"
 # A separate log, so the n8n log (logs/runs.csv) and its daily summary stay as they were.
 # Same columns, so `python scripts/summarise_log.py logs/langgraph_runs.csv` works on it.
 LOG_FILE = PROJECT / "logs" / "langgraph_runs.csv"
+# Every saved run: paused, finished or failed. In logs/, which is git-ignored, because it
+# holds this PC's folder path and the briefings. Delete the file to start empty (paused
+# runs are then gone).
+CHECKPOINT_DB = PROJECT / "logs" / "checkpoints.db"
 
 # Same settings as the n8n Anthropic node (see prompts/briefing.md for why 1500).
 MODEL = "claude-haiku-5-5"
@@ -366,9 +375,10 @@ def human_review(state: BriefingState) -> dict:
     """No n8n equivalent in the built workflow (it was the optional Stage 5 approval step).
 
     interrupt() pauses the whole graph here. LangGraph saves the state in the checkpointer
-    and hands the value below to whoever is running the graph. The run continues only when
-    they call the graph again with Command(resume=...); that value becomes interrupt()'s
-    return value.
+    (logs/checkpoints.db) and hands the value below to whoever is running the graph. The
+    `run` command then exits. The run continues only when someone calls the graph again with
+    Command(resume=...) and the same run id (the `resume` command), maybe hours later, from
+    a new program. That value becomes interrupt()'s return value.
 
     Careful: on resume, LangGraph runs this node again FROM THE TOP. So nothing before
     interrupt() may have side effects (no sending, no logging), or it would happen twice.
@@ -447,6 +457,8 @@ def route_after_review(state: BriefingState) -> str:
 # Wiring the graph together.
 # ---------------------------------------------------------------------------
 def build_graph(checkpointer=None):
+    """checkpointer: where the state is saved after every step (see open_checkpoints).
+    None is only good for drawing: without one, the graph can't pause and resume."""
     # n8n: retry on fail, 3 tries, 5 seconds apart. backoff_factor=1 keeps the wait at 5s
     # (no doubling), jitter=False keeps it exact. retry_on picks which errors get a retry.
     retry = RetryPolicy(max_attempts=3, initial_interval=5.0, backoff_factor=1.0,
@@ -474,7 +486,74 @@ def build_graph(checkpointer=None):
 
     # The checkpointer saves the state after every step. interrupt() needs one: it is
     # where the paused run waits until it is resumed.
-    return builder.compile(checkpointer=checkpointer or InMemorySaver())
+    return builder.compile(checkpointer=checkpointer)
+
+
+def open_checkpoints(path: Path | None = None):
+    """Open the SQLite checkpoint file (created if missing). Use it in a `with` block, which
+    closes the file again at the end:
+
+        with open_checkpoints() as checkpointer:
+            graph = build_graph(checkpointer)
+
+    Before, the graph used InMemorySaver: the saved state lived in memory and was gone when
+    the program ended, so the approval had to happen in the same program, at the keyboard.
+    SqliteSaver writes the same saved states to a file instead."""
+    path = path or CHECKPOINT_DB  # read here, not in the def line, so tests can point it elsewhere
+    path.parent.mkdir(exist_ok=True)
+    return SqliteSaver.from_conn_string(str(path))
+
+
+# ---------------------------------------------------------------------------
+# Runs, pauses and resumes. A run id is LangGraph's thread_id: the name the
+# checkpointer files a run's saved states under, so resume finds the right run.
+# ---------------------------------------------------------------------------
+def config_for(run_id: str) -> dict:
+    return {"configurable": {"thread_id": run_id}}
+
+
+def new_run_id() -> str:
+    """Like run-20261202-095006-a3f1: the start time, plus 4 random characters so two runs
+    started in the same second can't get the same id (and mix up their saved states)."""
+    return f"run-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
+
+
+def start_run(graph, run_id: str, csv_path: str, dry_run: bool) -> dict:
+    """Run the graph from the start until it ends (quiet run) or pauses for approval.
+    dry_run is saved with the run, so a dry run stays a dry run when it is resumed."""
+    return graph.invoke({"csv_path": csv_path, "dry_run": dry_run}, config_for(run_id))
+
+
+def waiting_for_approval(graph, run_id: str) -> dict | None:
+    """The draft a paused run is waiting on, or None if the run is not waiting
+    (it finished, it failed, or there is no run with that id).
+
+    get_state() reads the run's latest saved state from the checkpointer. A run paused by
+    interrupt() has the value it handed out in snapshot.interrupts."""
+    snapshot = graph.get_state(config_for(run_id))
+    if not snapshot.interrupts:
+        return None
+    return {
+        **snapshot.interrupts[0].value,  # briefing, newest_interval, number_check
+        "run_id": run_id,
+        "dry_run": snapshot.values.get("dry_run", False),
+    }
+
+
+def pending_runs(graph) -> list[dict]:
+    """Every run in the checkpoint file that is waiting for approval, oldest first.
+    checkpointer.list(None) goes through every saved state of every run."""
+    run_ids = {saved.config["configurable"]["thread_id"] for saved in graph.checkpointer.list(None)}
+    drafts = [waiting_for_approval(graph, run_id) for run_id in sorted(run_ids)]
+    return [draft for draft in drafts if draft]
+
+
+def resume_run(graph, run_id: str, answer: dict) -> dict:
+    """Carry on a paused run from human_review, with the person's answer.
+
+    This never calls Claude again: only human_review and the nodes after it run.
+    write_briefing's briefing and token counts come out of the checkpoint file."""
+    return graph.invoke(Command(resume=answer), config_for(run_id))
 
 
 # ---------------------------------------------------------------------------
@@ -482,7 +561,8 @@ def build_graph(checkpointer=None):
 # ---------------------------------------------------------------------------
 def ask_person(draft: dict) -> dict:
     """Show the draft and ask what to do. Returns the value passed to Command(resume=...)."""
-    print(f"\nDraft briefing for the {draft['newest_interval']} interval:\n")
+    dry = ", dry run: nothing is sent" if draft.get("dry_run") else ""
+    print(f"\nDraft briefing for the {draft['newest_interval']} interval ({draft['run_id']}{dry}):\n")
     print(draft["briefing"])
     print(f"\n{draft['number_check']}")
     while True:
@@ -501,48 +581,95 @@ def ask_person(draft: dict) -> dict:
             print("Nothing typed, so nothing changed.")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Intraday staffing briefing as a LangGraph graph")
-    parser.add_argument("--csv", default=str(DATA_FILE), help="interval file to read")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="print the briefing instead of sending it (Claude is still called)")
-    parser.add_argument("--draw", action="store_true", help="print the graph as a Mermaid diagram and stop")
-    args = parser.parse_args()
+def report_failure(graph, run_id: str, error: Exception, dry_run: bool) -> int:
+    """n8n: the separate Error workflow. The saved state says which node was about to run
+    when it failed, so the log and the alert can name it, like "failed at write_briefing"."""
+    failed = ", ".join(graph.get_state(config_for(run_id)).next) or "unknown"
+    write_log_line("error", "", 0, False, 0, 0, failed)
+    print(f"Run {run_id} failed at node {failed}: {error}", file=sys.stderr)
+    if not dry_run:
+        try:
+            post_to_telegram(f"Intraday briefing (LangGraph) failed at node: {failed}")
+        except Exception as alert_error:
+            print(f"The error alert could not be sent either: {alert_error}", file=sys.stderr)
+    return 1
 
-    graph = build_graph()
-    if args.draw:
-        print(graph.get_graph().draw_mermaid())
-        return 0
 
-    # A thread_id names this run in the checkpointer, so a resume finds the right paused run.
-    config = {"configurable": {"thread_id": datetime.now().strftime("run-%Y%m%dT%H%M%S")}}
-    try:
-        result = graph.invoke({"csv_path": args.csv, "dry_run": args.dry_run}, config)
-        # A paused run returns its interrupt() values under "__interrupt__".
-        while "__interrupt__" in result:
-            answer = ask_person(result["__interrupt__"][0].value)
-            result = graph.invoke(Command(resume=answer), config)
-    except Exception as error:
-        # n8n: the separate Error workflow. The saved state says which node was about to run
-        # when it failed, so the alert can name it, like "failed at write_briefing".
-        failed = ", ".join(graph.get_state(config).next) or "unknown"
-        write_log_line("error", "", 0, False, 0, 0, failed)
-        print(f"Run failed at node {failed}: {error}", file=sys.stderr)
-        if not args.dry_run:
-            try:
-                post_to_telegram(f"Intraday briefing (LangGraph) failed at node: {failed}")
-            except Exception as alert_error:
-                print(f"The error alert could not be sent either: {alert_error}", file=sys.stderr)
-        return 1
-
+def show_result(result: dict) -> None:
+    """What happened in a run that reached the end."""
     if not result["flagged"]:
         print(f"Quiet run: the newest interval ({result['newest_interval']}) is not 2+ agents short.")
     elif result["decision"] == "reject":
         print("Rejected: nothing was sent.")
     elif result.get("sent"):
         print("Sent to Telegram.")
-    print(f"Logged to {LOG_FILE.relative_to(PROJECT)}")
+    shown = LOG_FILE.relative_to(PROJECT) if LOG_FILE.is_relative_to(PROJECT) else LOG_FILE
+    print(f"Logged to {shown}")
+
+
+def cmd_run(graph, args) -> int:
+    """run: from the start to the approval pause, then exit. Nobody has to be at the keyboard."""
+    run_id = new_run_id()
+    try:
+        result = start_run(graph, run_id, args.csv, args.dry_run)
+    except Exception as error:
+        return report_failure(graph, run_id, error, args.dry_run)
+    # A paused run returns its interrupt() value under "__interrupt__".
+    if "__interrupt__" in result:
+        print(f"Waiting for approval. Run id: {run_id}")
+        print(f"To review it: .venv-langgraph\\Scripts\\python langgraph_briefing\\briefing_graph.py resume {run_id}")
+        return 0
+    show_result(result)  # a quiet run has nothing to approve and is already finished
     return 0
+
+
+def cmd_resume(graph, args) -> int:
+    """resume <run_id>: show the saved draft and number check, then approve, edit or reject."""
+    draft = waiting_for_approval(graph, args.run_id)
+    if draft is None:
+        print(f"Run {args.run_id} is not waiting for approval. "
+              "The pending command lists the runs that are.", file=sys.stderr)
+        return 1
+    answer = ask_person(draft)
+    try:
+        result = resume_run(graph, args.run_id, answer)
+    except Exception as error:
+        return report_failure(graph, args.run_id, error, draft["dry_run"])
+    show_result(result)
+    return 0
+
+
+def cmd_pending(graph, args) -> int:
+    """pending: one line per run waiting for approval."""
+    runs = pending_runs(graph)
+    if not runs:
+        print("No runs are waiting for approval.")
+    for run in runs:
+        dry = "  (dry run)" if run["dry_run"] else ""
+        print(f"{run['run_id']}  interval {run['newest_interval']}  {run['number_check']}{dry}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Intraday staffing briefing as a LangGraph graph")
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="run until the approval pause, print the run id, exit")
+    run.add_argument("--csv", default=str(DATA_FILE), help="interval file to read")
+    run.add_argument("--dry-run", action="store_true",
+                     help="print the briefing at the end instead of sending it (Claude is still called)")
+    resume = commands.add_parser("resume", help="show a paused run's draft, then approve, edit or reject")
+    resume.add_argument("run_id", help="the id that run printed, or one from pending")
+    commands.add_parser("pending", help="list the runs waiting for approval")
+    commands.add_parser("draw", help="print the graph as a Mermaid diagram")
+    args = parser.parse_args()
+
+    if args.command == "draw":
+        print(build_graph().get_graph().draw_mermaid())
+        return 0
+
+    handlers = {"run": cmd_run, "resume": cmd_resume, "pending": cmd_pending}
+    with open_checkpoints() as checkpointer:
+        return handlers[args.command](build_graph(checkpointer), args)
 
 
 if __name__ == "__main__":

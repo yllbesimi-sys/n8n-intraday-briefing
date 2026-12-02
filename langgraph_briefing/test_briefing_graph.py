@@ -1,6 +1,7 @@
 """
 Tests for the LangGraph briefing. No API key, no Telegram bot and no network needed:
-Claude and Telegram are swapped for fakes, and the log goes to a temporary folder.
+Claude and Telegram are swapped for fakes, and the log and the SQLite checkpoint file go
+to a temporary folder. The tests expect the full-day data file in data/.
 
 Run from the project folder:
     .venv-langgraph\\Scripts\\python -m unittest discover -s langgraph_briefing -v
@@ -55,8 +56,10 @@ class FakeTelegram:
 
 class GraphTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        tmp = Path(self.tmp.name)
+        # enterContext: cleaned up after the test, in reverse order, so the checkpoint file
+        # (opened below) is closed before its folder is deleted. Windows won't delete an open file.
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = tmp / "checkpoints.db"
         # Swap the outside world for fakes, and remember the real ones to put back.
         self.saved = (bg.LOG_FILE, bg.ask_claude, bg.post_to_telegram)
         bg.LOG_FILE = tmp / "runs.csv"
@@ -73,12 +76,12 @@ class GraphTest(unittest.TestCase):
             writer = csv.DictWriter(f, fieldnames=rows[0].keys())
             writer.writeheader()
             writer.writerows(rows)
-        self.graph = bg.build_graph()
-        self.config = {"configurable": {"thread_id": self.id()}}
+        # A real SQLite checkpoint file, like the command line uses.
+        self.graph = bg.build_graph(self.enterContext(bg.open_checkpoints(self.db)))
+        self.config = bg.config_for(self.id())
 
     def tearDown(self):
         bg.LOG_FILE, bg.ask_claude, bg.post_to_telegram = self.saved
-        self.tmp.cleanup()
 
     def log_lines(self):
         with open(bg.LOG_FILE, newline="", encoding="utf-8") as f:
@@ -214,6 +217,53 @@ class GraphTest(unittest.TestCase):
                          "Claude's briefing was replaced with the numbers-only template.")
         self.graph.invoke(Command(resume={"action": "approve"}), self.config)
         self.assertEqual(self.telegram.sent, [template])
+
+    # --- paused runs saved in SQLite ---------------------------------------------------
+
+    def test_paused_run_survives_a_restart(self):
+        db = self.db.with_name("restart.db")
+        run_id = bg.new_run_id()
+        # First "program": run until the approval pause, then close everything.
+        with bg.open_checkpoints(db) as checkpointer:
+            result = bg.start_run(bg.build_graph(checkpointer), run_id, str(self.up_to_11), False)
+        self.assertIn("__interrupt__", result)
+        self.assertEqual(len(self.claude.calls), 1)
+
+        # Second "program", like after a restart: a brand-new checkpointer and graph on the
+        # same file. From here on, any call to Claude fails the test.
+        self.claude = bg.ask_claude = FakeClaude(error=AssertionError("resume called Claude"))
+        with bg.open_checkpoints(db) as checkpointer:
+            graph = bg.build_graph(checkpointer)
+            self.assertEqual([run["run_id"] for run in bg.pending_runs(graph)], [run_id])
+            draft = bg.waiting_for_approval(graph, run_id)
+            self.assertEqual(draft["briefing"], GOOD)
+            self.assertEqual(draft["number_check"],
+                             "Number check: passed. Every number is in the flagged data.")
+            result = bg.resume_run(graph, run_id, {"action": "approve"})
+            self.assertEqual(bg.pending_runs(graph), [])  # not waiting any more
+
+        self.assertEqual(self.claude.calls, [])
+        self.assertTrue(result["sent"])
+        self.assertEqual(self.telegram.sent, [GOOD])
+        # The tokens of the Claude call from before the restart still reach the log.
+        self.assertEqual(self.log_lines()[0][1:], ["ok", "11:00", "1", "yes", "900", "120", ""])
+
+    def test_pending_lists_only_runs_waiting_for_approval(self):
+        quiet, finished, waiting = bg.new_run_id(), bg.new_run_id(), bg.new_run_id()
+        bg.start_run(self.graph, quiet, str(FULL_DAY), False)         # ends at once, nothing to approve
+        bg.start_run(self.graph, finished, str(self.up_to_11), False)
+        bg.resume_run(self.graph, finished, {"action": "reject"})     # approved or rejected: done
+        bg.start_run(self.graph, waiting, str(self.up_to_11), True)   # a dry run, still waiting
+
+        pending = bg.pending_runs(self.graph)
+        self.assertEqual([run["run_id"] for run in pending], [waiting])
+        self.assertTrue(pending[0]["dry_run"])  # remembered from the run command
+        self.assertEqual(pending[0]["newest_interval"], "11:00")
+        self.assertIsNone(bg.waiting_for_approval(self.graph, finished))
+        self.assertIsNone(bg.waiting_for_approval(self.graph, "run-that-does-not-exist"))
+
+    def test_run_ids_are_unique(self):
+        self.assertEqual(len({bg.new_run_id() for _ in range(50)}), 50)
 
     # --- Telegram errors -------------------------------------------------------------
 

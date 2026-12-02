@@ -11,7 +11,8 @@ Two things are new:
   straight from the data.
 - **The graph pauses before anything is sent to Telegram.** A person reads the draft and the result
   of the number check, then chooses approve, edit or reject. In n8n this was the optional Stage 5
-  approval step, and it was never built.
+  approval step, and it was never built. The paused run is saved in a SQLite file, so the program
+  can end and the approval can happen later, even after a restart.
 
 ## The graph
 
@@ -34,7 +35,7 @@ flowchart TD
 ```
 
 Dotted arrows are conditional edges: a small function decides which way to go.
-`python langgraph_briefing/briefing_graph.py --draw` prints the diagram LangGraph builds from the code.
+`python langgraph_briefing/briefing_graph.py draw` prints the diagram LangGraph builds from the code.
 
 ## Three ideas before the nodes
 
@@ -137,12 +138,15 @@ can't keep calling Claude (and spending money).
 ### 6. `human_review`  (new: the interrupt)
 This is the pause. The node calls `interrupt({...draft...})`, and three things happen:
 
-1. LangGraph stops the run and saves the whole state in the **checkpointer** (here `InMemorySaver`).
-2. `graph.invoke(...)` returns to the caller with the draft under the key `"__interrupt__"`.
+1. LangGraph stops the run and saves the whole state in the **checkpointer**: the SQLite file
+   `logs/checkpoints.db` (see "Where paused runs wait" below).
+2. `graph.invoke(...)` returns to the caller with the draft under the key `"__interrupt__"`. The
+   `run` command prints the run id and exits.
 3. The run waits until someone calls `graph.invoke(Command(resume=answer), config)` with the same
-   `thread_id`. Then `interrupt()` returns `answer`, and the node carries on.
+   run id. That is the `resume` command, maybe hours later, in a new PowerShell window. Then
+   `interrupt()` returns `answer`, and the node carries on.
 
-The command-line runner (`main()`) shows the draft, then the number check line, and asks
+`resume <run_id>` shows the saved draft, then the number check line, and asks
 `[a]pprove and send, [e]dit, or [r]eject?`. Edit replaces the briefing text with what you type.
 Edited text is not number-checked again: it is the reviewer's own.
 
@@ -159,8 +163,9 @@ Approve or edit: go to `send_telegram`. Reject: go to `log_run`, nothing is sent
 
 ### 7. `send_telegram`  (n8n: Send a text message)
 Posts the briefing through the Telegram Bot API, using `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
-from the environment. Same retry policy as `write_briefing`. With `--dry-run` it prints the message
-instead and logs `sent: no`.
+from the environment. Same retry policy as `write_briefing`. For a run started with `run --dry-run`,
+it prints the message instead and logs `sent: no`. The dry-run choice is saved with the run, so
+`resume` remembers it.
 
 ### 8. `log_run`  (n8n: Make log line + Convert to File + Write File to Disk)
 Appends one line to `logs/langgraph_runs.csv` with the same columns as `logs/runs.csv`:
@@ -169,9 +174,32 @@ It is a separate file so the n8n log and its daily summary stay unchanged.
 `python scripts/summarise_log.py logs/langgraph_runs.csv` summarises it.
 
 ### When something fails  (n8n: the Error workflow)
-`main()` wraps the run in `try/except`. After a failure, `graph.get_state(config).next` says which
-node was running when it broke (the checkpointer saved the step before it). That name goes into the
-log's `error_node` column and into a Telegram alert, like "failed at node: write_briefing".
+The `run` and `resume` commands both wrap the graph in `try/except`. After a failure,
+`graph.get_state(config).next` says which node was running when it broke (the checkpointer saved
+the step before it). That name goes into the log's `error_node` column and into a Telegram alert,
+like "failed at node: send_telegram".
+
+## Where paused runs wait (the SQLite checkpointer)
+
+The first version used `InMemorySaver`, which kept the saved states in memory. They were gone
+when the program ended, so the person had to approve in the same program, at the keyboard. Now
+`open_checkpoints()` opens a `SqliteSaver`, which writes the same saved states to
+`logs/checkpoints.db`. The graph code doesn't change. Only the place the states are kept changes.
+
+- **Run id.** In LangGraph this is the `thread_id`: the name the checkpointer files a run's saved
+  states under. `new_run_id()` makes ids like `run-20261202-095006-a3f1`: the start time plus 4
+  random characters, so two runs started in the same second can't get the same id.
+- **`pending`** goes through every saved state in the file (`checkpointer.list(None)`) and keeps the
+  runs whose latest state is paused by `interrupt()`. Quiet, finished and failed runs aren't listed.
+- **`resume` never calls Claude again.** It runs only `human_review` and the nodes after it. The
+  briefing, the number check and the token counts come out of the file. A test checks this: it
+  pauses a run, closes everything, builds a brand-new graph on the same file (like a restart),
+  and resumes with a fake Claude that fails the test if it is called.
+- **The log line is written when a run ends**, so for a paused run that is at `resume`, with that
+  time as `run_time`. A run that is never resumed is never logged.
+- **The file is never committed.** It holds the briefings and this PC's folder path. It sits in
+  `logs/`, which is git-ignored, and `.gitignore` also ignores `*.db` files anywhere.
+- **To start empty**, delete `logs/checkpoints.db`. Runs still waiting for approval are lost.
 
 ## How to run it
 
@@ -199,14 +227,29 @@ written to a file. The n8n credential can't be read back out of n8n, so use a se
 $env:ANTHROPIC_API_KEY = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Anthropic key')).Password
 ```
 
-Make data where the newest interval is short, then run with `--dry-run` (calls Claude, prints instead of sending):
+Make data where the newest interval is short, then start a dry run. It calls Claude, pauses
+before sending, prints a run id and exits:
 
 ```powershell
 python scripts/make_intraday_data.py --interval 11:00
 ```
 
 ```powershell
-.venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py --dry-run
+.venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py run --dry-run
+```
+
+List the runs waiting for approval, at any time, from any PowerShell window:
+
+```powershell
+.venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py pending
+```
+
+Review one: it shows the draft and the number check, then asks approve, edit or reject. Put the
+run id from `run` or `pending` in place of `<run_id>`. This doesn't call Claude, so it doesn't
+need the Anthropic key. A dry run prints the message instead of sending it.
+
+```powershell
+.venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py resume <run_id>
 ```
 
 To send for real, also set the Telegram values. Get the chat ID from the Telegram node in n8n, and
@@ -228,10 +271,12 @@ the last line gives Telegram's reason, for example `Bad Request: chat not found`
 .venv-langgraph\Scripts\python -c "import sys; sys.path.insert(0, 'langgraph_briefing'); import briefing_graph as bg; bg.post_to_telegram('Test from the LangGraph briefing')"
 ```
 
-Then run without `--dry-run`:
+Then start a real run, and `resume` it with the run id it prints. The briefing is sent at
+`resume`, so that window needs the Telegram values. The `run` window only uses them for the error
+alert if something fails:
 
 ```powershell
-.venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py
+.venv-langgraph\Scripts\python langgraph_briefing\briefing_graph.py run
 ```
 
 Afterwards, bring back the full-day data file (the tests expect it):
@@ -250,7 +295,8 @@ python scripts/make_intraday_data.py
 | Branching | If node | Conditional edge (a function that returns a node name) |
 | Retries | "Retry on fail" on the node, every error | `RetryPolicy` on the node, with `retry_on` to pick which errors |
 | Checking Claude's numbers | A prompt rule, and reading 3 runs by hand (Stage 3) | `check_numbers` on every run: one retry naming the wrong numbers, then a numbers-only template |
-| Human approval | Telegram "send and wait for response" (not built) | `interrupt()` + checkpointer, built |
-| Schedule | Schedule Trigger | Not included. A scheduled run would sit waiting at the interrupt with no one at the keyboard; that needs a saved checkpointer (for example SQLite) and a second command to resume. |
+| Human approval | Telegram "send and wait for response" (not built) | `interrupt()` + a SQLite checkpointer: `run` pauses and exits, `resume <run_id>` approves later, even after a restart |
+| Where a paused run waits | n8n's own database (not built here) | `logs/checkpoints.db`, git-ignored; `pending` lists what is waiting |
+| Schedule | Schedule Trigger | Not included, but now possible: a scheduled `run` (Windows Task Scheduler, for example) pauses and exits, and a person runs `pending` and `resume` later |
 | Credentials | Stored in n8n | Environment variables for the session |
 | Testing | Pinned data, manual runs | Unit tests with fakes, no keys needed |
