@@ -266,7 +266,7 @@ agreed exception to "Yll builds every node": Claude Code built that workflow thr
     yet.
   - Learned: SqliteSaver locks the file while `list()` is reading, so collect the run ids first
     and read each run's state afterwards; reading inside the loop waits forever.
-- Stage 9 (optional, branch `langchain-agent`): code and tests done, not tried in a real run yet.
+- Stage 9 (optional, branch `langchain-agent`, pull request #1 on GitHub): done.
   A LangChain agent in `langchain_agent/` (Claude Code wrote it; explained in its README) that
   answers questions about the interval data ("which intervals were short today?", "how bad was
   11:00?"). Built with `create_agent` (langchain 1.5.2, langchain-anthropic 1.7.13, installed in
@@ -278,3 +278,13 @@ agreed exception to "Yll builds every node": Claude Code built that workflow thr
   as the briefing. 21 tests with a fake chat model and a fake Telegram; with the guard removed, the
   approval tests fail. The Stage 8 tests still pass. Main README has a short n8n vs LangGraph vs
   LangChain comparison.
+  - Real run (one chat, full-day data, keys only in that PowerShell window): every number matched
+    the data (11:00: 8.3 short, 35.3 needed, 27 of 30 logged in, 180 contacts vs 150 forecast,
+    adherence and volume; 14:00: 130 forecast, 130 actual). The 11:00 summary was approved and
+    arrived in Telegram. A 14:00 message was rejected: nothing was sent, and Claude said so and
+    did not retry. Asked again, it was approved and arrived. Without the key, the program stopped
+    with the "Set ANTHROPIC_API_KEY" message before calling Claude.
+  - Not tried yet: "which intervals were short today?", the trap question "how many agents short
+    in total?" (Claude should refuse to add up the gaps itself), and the edit decision.
+  - Learned: questions go after `You:` inside the chat, not at the PowerShell prompt; the chat ID
+    prompt shows the ID on screen, so blank it out before pasting output anywhere public.

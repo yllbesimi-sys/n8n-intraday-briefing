@@ -159,4 +159,16 @@ sends the tool descriptions and the chat so far, so a question costs more than o
 Checked the other way too: with `send_to_telegram` set to `False` in `interrupt_on`, the approval
 tests fail.
 
-Not tried in a real run with Claude yet.
+## Real run
+
+One chat with Claude Haiku 5.5 and Telegram, on the full-day data:
+
+- **About 11:00:** 8.3 agents short, 35.3 needed, 27 of 30 scheduled agents logged in, 180
+  contacts against 150 forecast, adherence and volume. Every number matches `calculate_gaps`.
+- **"what was the forecast 14:00?":** 130 contacts, and 130 actual, as in the file.
+- **Sending:** the 11:00 summary paused for approval, was approved, and arrived in Telegram. A
+  14:00 message was rejected: nothing was sent, and Claude said it would not retry unless asked.
+  Asked again and approved, it arrived.
+
+Not tried yet: "which intervals were short today?", a question the tools can't answer (the total
+shortage for the day, which Claude should refuse to add up itself), and the edit decision.
